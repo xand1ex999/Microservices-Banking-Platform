@@ -5,3 +5,18 @@ target/
 .mvn/wrapper/maven-wrapper.jar
 CLAUDE.md
 ARCHITECTURE.md
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+*.tfvars
+*.tfvars.json
+.terraformrc
+terraform.rc
+
+# OS / shell crash dumps
+*.stackdump
