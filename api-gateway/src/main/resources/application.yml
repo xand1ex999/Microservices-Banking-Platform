@@ -10,6 +10,8 @@ spring:
     gateway:
       observability:
         enabled: true
+      x-forwarded:
+        for-append: false
       routes:
         - id: auth-service
           uri: ${AUTH_SERVICE_URL:http://localhost:8080}
