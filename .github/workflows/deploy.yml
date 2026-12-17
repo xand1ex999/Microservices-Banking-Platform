@@ -45,6 +45,7 @@ jobs:
       contents: read
       id-token: write # lets the job request an OIDC token from GitHub
     strategy:
+      fail-fast: false # one flaky build should not cancel the other three
       matrix:
         service: [api-gateway, auth-service, banking-service, notification-service]
     steps:
