@@ -65,16 +65,22 @@ run_update() {
 }
 
 # Takes one server out of the ALB, updates it, puts it back.
+# Called as `if ! deploy_one`, where set -e is off, so every failing step must set rc itself.
 deploy_one() {
   local id=$1 tag=$2 rc=0
   echo "== $id: draining from load balancer"
-  aws elbv2 deregister-targets --target-group-arn "$TG" --targets "Id=$id,Port=8000"
-  aws elbv2 wait target-deregistered --target-group-arn "$TG" --targets "Id=$id,Port=8000"
-  echo "== $id: switching to $tag"
-  run_update "$id" "$tag" || rc=$?
+  aws elbv2 deregister-targets --target-group-arn "$TG" --targets "Id=$id,Port=8000" || return 1
+  aws elbv2 wait target-deregistered --target-group-arn "$TG" --targets "Id=$id,Port=8000" || rc=1
+  if [ "$rc" = 0 ]; then
+    echo "== $id: switching to $tag"
+    run_update "$id" "$tag" || rc=1
+  fi
   echo "== $id: back into load balancer, waiting for health check"
-  aws elbv2 register-targets --target-group-arn "$TG" --targets "Id=$id,Port=8000"
-  aws elbv2 wait target-in-service --target-group-arn "$TG" --targets "Id=$id,Port=8000"
+  aws elbv2 register-targets --target-group-arn "$TG" --targets "Id=$id,Port=8000" || rc=1
+  if ! aws elbv2 wait target-in-service --target-group-arn "$TG" --targets "Id=$id,Port=8000"; then
+    echo "::error::$id did not pass the ALB health check."
+    rc=1
+  fi
   return $rc
 }
 
