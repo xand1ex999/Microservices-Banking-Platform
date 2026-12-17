@@ -18,7 +18,7 @@ REGION=${AWS_REGION:-eu-west-2}
 AWS_BIN=${AWS_CLI:-aws}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-aws() { "$AWS_BIN" --region "$REGION" "$@"; }
+aws() { command "$AWS_BIN" --region "$REGION" "$@"; }
 
 if ! TG=$(aws elbv2 describe-target-groups --names "$PREFIX-gw-tg" \
   --query 'TargetGroups[0].TargetGroupArn' --output text 2> /dev/null); then
