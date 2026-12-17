@@ -1,0 +1,84 @@
+#!/bin/bash
+# Runs the 4 services from ECR with Docker Compose. Secrets come from SSM Parameter Store.
+set -euxo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+mkdir -p /usr/local/lib/docker/cli-plugins
+curl -fsSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 \
+  -o /usr/local/lib/docker/cli-plugins/docker-compose
+chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+mkdir -p /opt/app
+cd /opt/app
+
+param() {
+  aws ssm get-parameter --region ${region} --name "$1" --with-decryption --query Parameter.Value --output text
+}
+DB_PASSWORD=$(param ${db_password_param})
+JWT_SECRET=$(param ${jwt_secret_param})
+
+# .env is read by Compose itself: which image version to run.
+# The rolling deploy rewrites this line; the SSM parameter holds the live version.
+echo "TAG=$(param ${image_tag_param})" > .env
+
+# secrets.env is passed into the containers and readable by root only.
+umask 077
+cat > secrets.env <<ENV
+JWT_SECRET=$JWT_SECRET
+DB_AUTH_PASSWORD=$DB_PASSWORD
+DB_BANKING_PASSWORD=$DB_PASSWORD
+DB_NOTIFICATION_PASSWORD=$DB_PASSWORD
+ENV
+umask 022
+
+cat > compose.yml <<'YAML'
+x-service: &service
+  restart: unless-stopped
+  env_file: secrets.env
+
+services:
+  api-gateway:
+    <<: *service
+    image: ${registry}/deployed/api-gateway:$${TAG}
+    ports:
+      - "8000:8000"
+    environment:
+      AUTH_SERVICE_URL: http://auth-service:8080
+      BANKING_SERVICE_URL: http://banking-service:8082
+      MANAGEMENT_TRACING_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: -Xmx384m
+
+  auth-service:
+    <<: *service
+    image: ${registry}/deployed/auth-service:$${TAG}
+    environment:
+      DB_AUTH_URL: jdbc:postgresql://${db_host}:5432/auth_db
+      DB_AUTH_USERNAME: postgres
+      KAFKA_URL: ${kafka_ip}:9092
+      MANAGEMENT_TRACING_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: -Xmx384m
+
+  banking-service:
+    <<: *service
+    image: ${registry}/deployed/banking-service:$${TAG}
+    environment:
+      DB_BANKING_URL: jdbc:postgresql://${db_host}:5432/banking_db
+      DB_BANKING_USERNAME: postgres
+      MANAGEMENT_TRACING_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: -Xmx384m
+
+  notification-service:
+    <<: *service
+    image: ${registry}/deployed/notification-service:$${TAG}
+    environment:
+      DB_NOTIFICATION_URL: jdbc:postgresql://${db_host}:5432/notifications_db
+      DB_NOTIFICATION_USERNAME: postgres
+      KAFKA_URL: ${kafka_ip}:9092
+      MANAGEMENT_TRACING_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: -Xmx384m
+YAML
+
+aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${registry}
+docker compose pull
+docker compose up -d

@@ -1,0 +1,44 @@
+#!/bin/bash
+# Kafka broker (single node, KRaft) + one-off creation of the app databases in RDS.
+set -euxo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+
+docker run -d --name kafka --hostname kafka --restart unless-stopped \
+  -p 9092:9092 \
+  -v kafka_data:/var/lib/kafka/data \
+  -e KAFKA_NODE_ID=1 \
+  -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093 \
+  -e KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,CONTROLLER://:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://${kafka_ip}:9092 \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT \
+  -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+  -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=true \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+  -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+  -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk \
+  -e KAFKA_HEAP_OPTS="-Xmx512m -Xms512m" \
+  apache/kafka:3.7.0
+
+# Create auth_db, banking_db and notifications_db in RDS with the repo's init script.
+mkdir -p /opt/db-init
+cat > /opt/db-init/01_create_databases.sh <<'SCRIPT'
+${init_script}
+SCRIPT
+
+DB_PASSWORD=$(aws ssm get-parameter --region ${region} --name ${db_password_param} \
+  --with-decryption --query Parameter.Value --output text)
+
+for attempt in $(seq 1 30); do
+  if docker run --rm -e PGHOST=${db_host} -e PGPASSWORD="$DB_PASSWORD" -e POSTGRES_USER=postgres \
+      -v /opt/db-init:/init postgres:16 bash /init/01_create_databases.sh; then
+    echo "databases ready"
+    break
+  fi
+  sleep 10
+done

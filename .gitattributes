@@ -3,3 +3,4 @@
 *.tf text eol=lf
 *.tfvars text eol=lf
 *.sh text eol=lf
+*.tftpl text eol=lf
