@@ -1,56 +1,86 @@
-name: Deploy
+name: Build & Deploy
 
-# on:
-#   push:
-#     branches:
-#       - main
-
+# main -> tests -> 4 Docker images in ECR (tagged with the commit SHA) -> rolling deploy to AWS.
+# No AWS keys are stored in GitHub: each run gets temporary credentials through OIDC.
 on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "load-tests/**", "infra/terraform/**"]
   workflow_dispatch:
+
+# One deploy at a time; a newer push waits instead of interrupting a rollout halfway.
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-west-2
+  # Created by infra/aws/shared (output github_deploy_role_arn). Trusts only this repo's main branch.
+  AWS_ROLE_ARN: arn:aws:iam::025540956906:role/deployed-github-deploy
+
+permissions:
+  contents: read
 
 jobs:
   test:
     name: Build & Test
     runs-on: ubuntu-latest
     timeout-minutes: 20
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
-          java-version: '21'
-          distribution: 'temurin'
+          java-version: "21"
+          distribution: temurin
           cache: maven
-
       - name: Compile & Test
         run: mvn clean verify --batch-mode --no-transfer-progress
 
-  deploy:
-    name: Deploy to VPS
+  images:
+    name: Image ${{ matrix.service }}
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # lets the job request an OIDC token from GitHub
+    strategy:
+      matrix:
+        service: [api-gateway, auth-service, banking-service, notification-service]
     steps:
-      - name: Deploy to VPS
-        uses: appleboy/ssh-action@v1.0.3
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
-          host: ${{ vars.VPS_HOST }}
-          username: ${{ vars.VPS_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            set -e
-            cd ~/deployed
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push (skipped if this SHA is already in ECR)
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/deployed/${{ matrix.service }}
+          REPO: deployed/${{ matrix.service }}
+        run: |
+          TAG=${GITHUB_SHA::7}
+          if aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" > /dev/null 2>&1; then
+            echo "$IMAGE:$TAG already exists (tags are immutable), skipping build"
+            exit 0
+          fi
+          docker build --provenance=false -f ${{ matrix.service }}/Dockerfile -t "$IMAGE:$TAG" .
+          docker push "$IMAGE:$TAG"
 
-            if [ ! -f .env ]; then
-              echo "ERROR: .env is missing on the server — deployment aborted"
-              exit 1
-            fi
-
-            git fetch origin
-            git reset --hard origin/main
-            docker compose --profile full up --build --remove-orphans --wait -d
-            docker image prune -f
+  deploy:
+    name: Rolling deploy
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Deploy one server at a time
+        run: bash infra/aws/deploy/rolling-deploy.sh "${GITHUB_SHA::7}"
